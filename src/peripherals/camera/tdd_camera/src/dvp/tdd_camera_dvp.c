@@ -30,6 +30,9 @@ typedef struct {
     TDD_DVP_SR_CFG_T          sensor;
     TDD_DVP_SR_INTFS_T        intfs;
     TUYA_DVP_CFG_T            dvp_cfg;
+    TUYA_CAMERA_PPI_E         ppi;      /* last geometry, for the setup replay */
+    uint16_t                  fps;
+    bool                      is_inited;
 }CAMERA_DVP_DEV_T;
 
 /***********************************************************
@@ -42,7 +45,31 @@ static CAMERA_DVP_DEV_T *sg_dvp_dev = NULL;
 ***********************************************************/
 OPERATE_RET __tdd_dvp_setup_callback(void *args)
 {
+    CAMERA_DVP_DEV_T     *dev = sg_dvp_dev;
+    TDD_DVP_SR_USR_CFG_T *usr = NULL;
+    OPERATE_RET           rt  = OPRT_OK;
+
     (void)args;
+    (void)rt;
+
+    if (NULL == dev) {
+        return OPRT_COM_ERROR;
+    }
+    usr = &dev->sensor.usr_cfg;
+
+    /* The platform calls this once the sensor clock and its frame receiver are
+     * up; replay reset, tables and geometry so the first frame it sees starts
+     * at a frame head. */
+    if (dev->intfs.rst) {
+        TUYA_CALL_ERR_RETURN(dev->intfs.rst(&usr->rst, dev->intfs.arg));
+    }
+    if (dev->intfs.init) {
+        TUYA_CALL_ERR_RETURN(dev->intfs.init(&usr->i2c, dev->intfs.arg));
+    }
+    if (dev->intfs.set_ppi) {
+        TUYA_CALL_ERR_RETURN(dev->intfs.set_ppi(&usr->i2c, dev->ppi, dev->fps, dev->intfs.arg));
+    }
+
     return OPRT_OK;
 }
 
@@ -154,6 +181,7 @@ static OPERATE_RET __tdd_camera_dvp_init(CAMERA_DVP_DEV_T *dev, TDD_CAMERA_OPEN_
     memcpy(&dev->dvp_cfg.encoded_quality, &cfg->encoded_quality, sizeof(TUYA_DVP_ENCODED_QUALITY));
 
     TUYA_CALL_ERR_RETURN(tkl_dvp_init(&dev->dvp_cfg));
+    tkl_dvp_stop(); /* output is open()'s to enable */
 
     return OPRT_OK;
 }
@@ -178,6 +206,12 @@ static OPERATE_RET __tdd_camera_dvp_open(TDD_CAMERA_DEV_HANDLE_T device, TDD_CAM
     sg_dvp_dev = dvp_dev;
     p_usr_cfg  = &(dvp_dev->sensor.usr_cfg);
 
+    /* Power, I2C, reset and the sensor's registers are board state, not session
+     * state: bring them up once and let open/close be start/stop. */
+    if(dvp_dev->is_inited) {
+        return tkl_dvp_start();
+    }
+
     if(p_usr_cfg->i2c.port < TUYA_I2C_NUM_MAX) {
         TUYA_CALL_ERR_RETURN(tdd_dvp_i2c_init(&p_usr_cfg->i2c));
     }
@@ -200,10 +234,15 @@ static OPERATE_RET __tdd_camera_dvp_open(TDD_CAMERA_DEV_HANDLE_T device, TDD_CAM
 
     if(dvp_dev->intfs.set_ppi) {
         TUYA_CAMERA_PPI_E ppi = (TUYA_CAMERA_PPI_E)((cfg->width << 16) | cfg->height);
+
+        dvp_dev->ppi = ppi;
+        dvp_dev->fps = cfg->fps;
         TUYA_CALL_ERR_RETURN(dvp_dev->intfs.set_ppi(&p_usr_cfg->i2c, ppi, cfg->fps, dvp_dev->intfs.arg));
     }
 
-    return rt;
+    dvp_dev->is_inited = true;
+
+    return tkl_dvp_start();
 }
 
 /**
@@ -213,7 +252,26 @@ static OPERATE_RET __tdd_camera_dvp_open(TDD_CAMERA_DEV_HANDLE_T device, TDD_CAM
  */
 static OPERATE_RET __tdd_camera_dvp_close(TDD_CAMERA_DEV_HANDLE_T device)
 {
-    return OPRT_NOT_SUPPORTED;
+    if(NULL == device) {
+        return OPRT_INVALID_PARM;
+    }
+    /* Stop, not teardown - tkl_dvp_deinit belongs to shutting the board down. */
+    return tkl_dvp_stop();
+}
+
+/**
+ * @brief Change the H.264 encoder target bitrate while streaming
+ * @param device DVP camera device handle
+ * @param kbps target bitrate in kbps
+ * @return OPRT_OK when accepted, OPRT_RESOURCE_NOT_READY when the encoder is
+ *         still applying a previous request, or another error code
+ */
+static OPERATE_RET __tdd_camera_dvp_set_bitrate(TDD_CAMERA_DEV_HANDLE_T device, uint32_t kbps)
+{
+    if (NULL == device || 0 == kbps) {
+        return OPRT_INVALID_PARM;
+    }
+    return tkl_dvp_set_h264_bitrate(kbps);
 }
 
 /**
@@ -227,7 +285,7 @@ static OPERATE_RET __tdd_camera_dvp_close(TDD_CAMERA_DEV_HANDLE_T device)
 OPERATE_RET tdl_camera_dvp_device_register(char *name, TDD_DVP_SR_CFG_T *sr_cfg, TDD_DVP_SR_INTFS_T *sr_intfs)
 {
     CAMERA_DVP_DEV_T *dvp_dev = NULL;
-    TDD_CAMERA_DEV_INFO_T dev_info;
+    TDD_CAMERA_DEV_INFO_T dev_info = {0};
 
     if(NULL == name || NULL == sr_cfg) {
         return OPRT_INVALID_PARM;
@@ -246,11 +304,14 @@ OPERATE_RET tdl_camera_dvp_device_register(char *name, TDD_DVP_SR_CFG_T *sr_cfg,
     dev_info.max_fps    = sr_cfg->max_fps;
     dev_info.max_width  = sr_cfg->max_width;
     dev_info.max_height = sr_cfg->max_height;
-    dev_info.fmt        = sr_cfg->fmt;
+    /* Platform DVP encoder accepts raw YUV422, hardware JPEG and H264
+     * (see __tdd_camera_dvp_open output_mode switch). */
+    dev_info.supported_fmts = TDL_CAMERA_FMT_YUV422 | TDL_CAMERA_FMT_JPEG | TDL_CAMERA_FMT_H264;
 
     TDD_CAMERA_INTFS_T camera_intfs = {
-        .open  = __tdd_camera_dvp_open,
-        .close = __tdd_camera_dvp_close,
+        .open        = __tdd_camera_dvp_open,
+        .close       = __tdd_camera_dvp_close,
+        .set_bitrate = __tdd_camera_dvp_set_bitrate,
     };
 
     return tdl_camera_device_register(name, (TDD_CAMERA_DEV_HANDLE_T)dvp_dev, &camera_intfs, &dev_info);

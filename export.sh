@@ -233,6 +233,18 @@ tuya_uv_print_diag() {
     done
 }
 
+tuya_warn_uv_lock_contention() {
+    # uv serializes environment access via OS-level file locks (e.g. .venv/.lock)
+    # and waits for a busy lock silently (nothing is printed without -v), which
+    # looks like a hang. A leftover lock FILE after a crash is normal and
+    # harmless; only a live uv process holding the lock blocks us.
+    local reason="$1"
+    tuya_info "[TuyaOpen] $reason"
+    tuya_info "           uv waits silently for its file lock (e.g. $OPEN_SDK_ROOT/.venv/.lock)."
+    tuya_info '           Likely another TuyaOpen/uv session holds it. Check: pgrep -x uv'
+    tuya_info '           Close other sessions or stop stray uv processes, then re-run: . ./export.sh'
+}
+
 tuya_uv_run_stream() {
     # Run OPEN_SDK_UV with streaming line-by-line callback and correct exit code.
     # Uses a FIFO so the while loop runs in the current shell (variable mutations
@@ -253,11 +265,41 @@ tuya_uv_run_stream() {
     if mkfifo "$fifo" 2>/dev/null; then
         "$OPEN_SDK_UV" "$@" >"$fifo" 2>&1 &
         uv_pid=$!
+        # uv runs as a background job, so Ctrl+C in the sourcing shell never
+        # reaches it: it would keep running and hold the environment lock,
+        # silently blocking every later sync. Kill it on INT/TERM (existing
+        # user traps are restored afterwards where `trap -p` is available).
+        _tuya_saved_traps=$(trap -p INT TERM 2>/dev/null || true)
+        trap 'kill -TERM "$uv_pid" 2>/dev/null || true' INT TERM
+        # A run blocked on a busy uv lock produces no output at all: the
+        # sentinel file marks the first output line; a one-shot background
+        # watchdog explains total silence after 10 seconds.
+        _tuya_uv_sentinel="$fifo.out"
+        rm -f "$_tuya_uv_sentinel" 2>/dev/null || true
+        _tuya_uv_watchdog=0
+        if [ "${_tuya_uv_no_watchdog:-0}" -ne 1 ]; then
+            (
+                sleep 10
+                [ -e "$_tuya_uv_sentinel" ] && exit 0
+                kill -0 "$uv_pid" 2>/dev/null || exit 0
+                tuya_warn_uv_lock_contention 'uv has produced no output for 10+ seconds; it may be waiting to acquire a lock held by another uv process.'
+            ) &
+            _tuya_uv_watchdog=$!
+        fi
         while IFS= read -r line; do
+            [ -e "$_tuya_uv_sentinel" ] || : > "$_tuya_uv_sentinel"
             tuya_uv_capture_diag "$line"
             [ -n "$line" ] && "$on_line" "$line"
         done <"$fifo"
         wait "$uv_pid" || rc=$?
+        if [ "$_tuya_uv_watchdog" -ne 0 ]; then
+            kill "$_tuya_uv_watchdog" 2>/dev/null || true
+            wait "$_tuya_uv_watchdog" 2>/dev/null || true
+        fi
+        trap - INT TERM
+        [ -n "$_tuya_saved_traps" ] && eval "$_tuya_saved_traps" 2>/dev/null
+        rm -f "$_tuya_uv_sentinel" 2>/dev/null || true
+        unset _tuya_saved_traps _tuya_uv_sentinel _tuya_uv_watchdog
         rm -f "$fifo" 2>/dev/null || true
     else
         tmp=$(mktemp 2>/dev/null || printf '%s' "/tmp/tuya_uv_stream_$$")
@@ -438,7 +480,7 @@ tuya_cleanup() {
     unset _tuya_sync_current _tuya_sync_last_name _tuya_sync_pkg_total
     unset _tuya_py_artifact _tuya_py_total_mib _tuya_py_recv_mib
     unset _tuya_prog_last_text _tuya_prog_last_at _tuya_prog_last_pct
-    unset _tuya_uv_diag
+    unset _tuya_uv_diag _tuya_uv_no_watchdog
     unset -f tuya_debug tuya_error \
              tuya_is_sdk_root tuya_print_version tuya_has_cmd \
              tuya_ensure_dir tuya_path_add \
@@ -456,6 +498,7 @@ tuya_cleanup() {
              tuya_test_python_exe tuya_install_python tuya_install_python_ide \
              tuya_run_python_install tuya_python_install_error \
              tuya_uv_reset_diag tuya_uv_capture_diag tuya_uv_diag_is_network tuya_uv_print_diag \
+             tuya_warn_uv_lock_contention tuya_file_mtime_epoch \
              tuya_setup_python tuya_uv_sync_plan tuya_uv \
              tuya_lock_pkg_count tuya_sync_deps tuya_sync_deps_ide tuya_sync_deps_error \
              tuya_is_uv_venv tuya_migrate_legacy_venv \
@@ -974,15 +1017,16 @@ tuya_uv_source_label() {
 }
 
 tuya_download_uv() {
-    local url attempt mirror=0 total=0 rc=1 src=''
+    local url attempt mirror=0 total=0 rc=1 src='' size_human=''
+    size_human=$(tuya_human_size "${_tuya_uv_dl_size:-0}")
     total=$(tuya_get_uv_download_urls | wc -l | awk '{print $1}')
     for url in $(tuya_get_uv_download_urls); do
         mirror=$((mirror + 1))
         src=$(tuya_uv_source_label "$url")
-        if [ "$total" -gt 1 ]; then
-            tuya_info "[TuyaOpen] Downloading ${_tuya_uv_artifact} from ${src} (source ${mirror}/${total})"
+        if [ "$mirror" -eq 1 ]; then
+            tuya_info "[TuyaOpen] Downloading uv v${_tuya_uv_ver} (${size_human}) from ${src}..."
         else
-            tuya_info "[TuyaOpen] Downloading ${_tuya_uv_artifact} from ${src}"
+            tuya_info "[TuyaOpen] Downloading uv v${_tuya_uv_ver} from ${src} (source ${mirror}/${total})..."
         fi
         tuya_debug "[TuyaOpen] URL: $url"
         attempt=1
@@ -1019,10 +1063,7 @@ tuya_resolve_uv() {
     fi
 
     tuya_ensure_dir "$(dirname "$_tuya_uv_archive")" || return 1
-    local size_human
-    size_human=$(tuya_human_size "${_tuya_uv_dl_size:-0}")
     [ -n "${_tuya_region_msg:-}" ] && tuya_info "$_tuya_region_msg"
-    tuya_info "[TuyaOpen] Downloading uv v${_tuya_uv_ver} (${size_human})..."
     if ! tuya_download_uv; then
         tuya_error Uv 'uv download failed.' 'All mirrors and retries exhausted.' \
             'Check network or proxy.' 'See manual install below.'
@@ -1174,8 +1215,10 @@ tuya_install_python_ide() {
     _tuya_prog_last_text=''
     _tuya_prog_last_at=0
     _tuya_prog_last_pct=-1
+    _tuya_uv_no_watchdog=1
     tuya_uv_run_stream tuya_parse_python_install_line \
         python install "$TUYA_PYTHON_VERSION" --install-dir "$install_dir" --no-registry --no-bin || rc=$?
+    _tuya_uv_no_watchdog=0
     return "$rc"
 }
 
@@ -1200,10 +1243,13 @@ tuya_python_install_error() {
 # Run one `uv python install` attempt, announcing the source it downloads from
 # (so the origin is visible in logs for later diagnosis).
 tuya_run_python_install() {
-    local install_dir="$1" src="$2" rc=0
+    # $3=1 routes uv through the progress parser instead of letting it write to
+    # the terminal: used for an attempt that still has a fallback left, so a
+    # recoverable mirror failure shows a summary line, not uv's raw error chain.
+    local install_dir="$1" src="$2" quiet="${3:-0}" rc=0
     tuya_uv_reset_diag
     tuya_info "[TuyaOpen] Installing Python $TUYA_PYTHON_VERSION from ${src}..."
-    if tuya_is_ide_host; then
+    if tuya_is_ide_host || [ "$quiet" -eq 1 ]; then
         tuya_install_python_ide || rc=$?
     else
         tuya_uv --with-progress python install "$TUYA_PYTHON_VERSION" \
@@ -1213,7 +1259,7 @@ tuya_run_python_install() {
 }
 
 tuya_install_python() {
-    local install_dir rc=0 saved_py_mirror=""
+    local install_dir rc=0 saved_py_mirror="" reason=""
     install_dir=$(tuya_python_install_dir)
     saved_py_mirror="${UV_PYTHON_INSTALL_MIRROR:-}"
 
@@ -1231,13 +1277,20 @@ tuya_install_python() {
         UV_PYTHON_INSTALL_MIRROR="$TUYA_PYTHON_INSTALL_MIRROR_CN"
         export UV_PYTHON_INSTALL_MIRROR
         tuya_debug "[TuyaOpen] Python mirror URL: $TUYA_PYTHON_INSTALL_MIRROR_CN"
-        tuya_run_python_install "$install_dir" 'npmmirror (CN mirror)'
+        tuya_run_python_install "$install_dir" 'npmmirror (CN mirror)' 1
         rc=$?
         unset UV_PYTHON_INSTALL_MIRROR
         if [ "$rc" -eq 0 ]; then
             return 0
         fi
-        tuya_info "[TuyaOpen] CN Python mirror failed (exit ${rc}); falling back to default source (GitHub)..."
+        if tuya_uv_diag_is_network; then
+            reason='network error'
+        else
+            reason="exit ${rc}"
+        fi
+        tuya_info "[TuyaOpen] CN Python mirror failed (${reason}); falling back to default source (GitHub)..."
+        # uv's full error chain is noise on a recoverable fallback; keep it for -v.
+        [ -n "${TUYAOPEN_EXPORT_VERBOSE:-}" ] && tuya_uv_print_diag
     fi
 
     # Default source (GitHub) — first choice overseas, fallback in CN.
@@ -1362,6 +1415,9 @@ tuya_sync_deps() {
     tuya_stage sync
     local plan saved_index="" saved_url="" rc=0 pkg_count
     tuya_uv_reset_diag
+    if command -v pgrep >/dev/null 2>&1 && pgrep -x uv >/dev/null 2>&1; then
+        tuya_warn_uv_lock_contention 'Another uv process is already running; dependency sync may pause until it finishes.'
+    fi
     plan=$(tuya_uv_sync_plan)
     pkg_count=$(tuya_lock_pkg_count)
     local src='PyPI (default)'
@@ -1390,6 +1446,11 @@ tuya_sync_deps() {
     esac
     [ "$rc" -ne 0 ] && tuya_sync_deps_error
     return "$rc"
+}
+
+tuya_file_mtime_epoch() {
+    # File mtime as epoch seconds: GNU stat (Linux), then BSD stat (macOS).
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
 }
 
 tuya_is_uv_venv() {
@@ -1424,8 +1485,10 @@ tuya_migrate_legacy_venv() {
 
 tuya_setup_venv() {
     tuya_stage venv
-    local managed_python="${_tuya_managed_python:-}" venv_path="$OPEN_SDK_ROOT/.venv" marker="" rc=0
-    local venv_py="$venv_path/bin/python"
+    local managed_python="${_tuya_managed_python:-}" venv_path="$OPEN_SDK_ROOT/.venv" rc=0
+    local venv_py="$venv_path/bin/python" marker="$venv_path/$TUYA_VENV_MARKER"
+    local sync_stamp="$venv_path/.uv-sync-ok"
+    local created_venv=0 need_sync=1 lock_mtime='' sync_mtime=''
     tuya_migrate_legacy_venv || return 1
 
     if ! tuya_is_uv_venv "$venv_path" || [ ! -x "$venv_py" ]; then
@@ -1439,24 +1502,47 @@ tuya_setup_venv() {
                 'Re-run: . ./export.sh'
             return 1
         }
-        marker="$venv_path/$TUYA_VENV_MARKER"
         printf 'managed-by=export.sh\npython=%s\n' "$TUYA_PYTHON_VERSION" > "$marker" || {
             tuya_error Venv 'Cannot write venv marker.' "$marker" \
                 'Check .venv permissions' 'Re-run: . ./export.sh'
             return 1
         }
+        created_venv=1
         tuya_debug '[TuyaOpen] .venv created.'
     fi
 
-    (
-        cd "$OPEN_SDK_ROOT" || exit 1
-        tuya_sync_deps
-    ) || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        # tuya_sync_deps already reported the specific cause (incl. uv output).
-        return 1
+    # Warm start: skip sync only when a PREVIOUS sync SUCCEEDED (.uv-sync-ok is
+    # written only after uv sync returns 0) and uv.lock has not changed since.
+    # The stamp is deliberately separate from the venv marker: the marker is
+    # written when the venv is first created (before sync), so keying the skip on
+    # it would make a failed/interrupted first sync permanently skip sync on every
+    # later run, leaving dependencies (e.g. cmake) half-installed.
+    # TUYAOPEN_EXPORT_VERBOSE forces a full sync (self-repair escape hatch).
+    if [ "$created_venv" -eq 0 ] && [ -z "${TUYAOPEN_EXPORT_VERBOSE:-}" ]; then
+        lock_mtime=$(tuya_file_mtime_epoch "$OPEN_SDK_ROOT/uv.lock") || lock_mtime=''
+        sync_mtime=$(tuya_file_mtime_epoch "$sync_stamp") || sync_mtime=''
+        if [ -n "$lock_mtime" ] && [ -n "$sync_mtime" ] && [ "$lock_mtime" -le "$sync_mtime" ]; then
+            need_sync=0
+        fi
     fi
-    tuya_debug '[TuyaOpen] Dependencies synced.'
+
+    if [ "$need_sync" -eq 1 ]; then
+        (
+            cd "$OPEN_SDK_ROOT" || exit 1
+            tuya_sync_deps
+        ) || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            # tuya_sync_deps already reported the specific cause (incl. uv output).
+            return 1
+        fi
+        tuya_debug '[TuyaOpen] Dependencies synced.'
+        # Record sync success (only reached when tuya_sync_deps returned 0); the
+        # warm-start check above compares this stamp's mtime to uv.lock.
+        touch "$sync_stamp" 2>/dev/null || true
+    else
+        tuya_stage sync
+        tuya_info '[TuyaOpen] Python dependencies up to date (uv.lock unchanged); skipping sync.'
+    fi
 
     if [ ! -x "$venv_py" ]; then
         tuya_error Sync '.venv Python missing after sync.' "$venv_py" \
@@ -1494,6 +1580,18 @@ tuya_platform_banner() {
     [ -z "$uv_ver" ] && uv_ver="$_tuya_uv_ver"
     tuya_info "OPEN_SDK_ROOT = $root"
     tuya_info "Host: $(uname -s) $(uname -m) | uv $uv_ver | Python $TUYA_PYTHON_VERSION"
+}
+
+tuya_clear_pythonhome() {
+    # An inherited PYTHONHOME (conda or another Python distribution active in
+    # the launching shell) breaks startup of every python this script and the
+    # venv run. Clear it like a standard venv activate does; deactivate
+    # restores it.
+    if [ -n "${PYTHONHOME:-}" ]; then
+        _OLD_TUYA_PYTHONHOME="$PYTHONHOME"
+        unset PYTHONHOME
+        tuya_debug '[TuyaOpen] Cleared inherited PYTHONHOME (deactivate restores it).'
+    fi
 }
 
 tuya_set_env() {
@@ -1570,6 +1668,11 @@ tuya_teardown() {
         tuya_path_remove "$uv_dir"
     fi
     unset VIRTUAL_ENV OPEN_SDK_ROOT OPEN_SDK_PYTHON OPEN_SDK_PIP OPEN_SDK_UV OPEN_SDK_MAKE_BIN OPEN_SDK_MAKE TUYAOPEN_ENV_ACTIVE
+    if [ -n "${_OLD_TUYA_PYTHONHOME:-}" ]; then
+        PYTHONHOME="$_OLD_TUYA_PYTHONHOME"
+        export PYTHONHOME
+        unset _OLD_TUYA_PYTHONHOME
+    fi
     if [ -n "${BASH_VERSION:-}" ] && [ -n "${_OLD_TUYA_PS1:-}" ]; then
         PS1="$_OLD_TUYA_PS1"
         unset _OLD_TUYA_PS1
@@ -1635,6 +1738,7 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
 fi
 
 tuya_guard_active   && { tuya_cleanup; return 0; }
+tuya_clear_pythonhome
 tuya_write_cold_start_hint "$(tuya_export_cold_start_kind)"
 tuya_detect_region
 tuya_check_git      || { tuya_cleanup; return 1; }

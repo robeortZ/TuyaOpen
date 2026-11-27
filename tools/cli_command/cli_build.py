@@ -2,6 +2,7 @@
 # coding=utf-8
 
 import os
+import re
 import sys
 import click
 import shutil
@@ -9,7 +10,8 @@ import shutil
 from tools.cli_command.util import (
     get_logger, get_global_params, check_proj_dir,
     env_read, env_write, parse_config_file, parse_yaml,
-    do_subprocess, get_country_code, redirect_stdout_stderr_to
+    do_subprocess, get_country_code, export_country_code,
+    redirect_stdout_stderr_to
 )
 from tools.cli_command.util_git import (
     git_clone, git_checkout, set_repo_mirro, git_get_commit
@@ -129,13 +131,18 @@ def prepare_platform(platform, chip=""):
         return True
 
     if os.path.exists(prepare_py):
-        parpare_cmd = "python platform_prepare.py"
+        cmd = [params["python"], "platform_prepare.py"]
     else:
-        parpare_cmd = "./platform_prepare.sh"
+        cmd = ["./platform_prepare.sh"]
 
     logger.info(f"Preparing platform [{platform}] ...")
-    cmd = f"cd {platform_root} && {parpare_cmd} {chip}"
-    ret = do_subprocess(cmd)
+    # chip defaults to "" (some platforms don't take one); appended only
+    # when set, since a passed-through empty string would otherwise become
+    # a real (unwanted) extra argument once shell=True string interpolation
+    # is replaced by an argv list.
+    if chip:
+        cmd.append(chip)
+    ret = do_subprocess(cmd, cwd=platform_root)
     if 0 != ret:
         return False
     return True
@@ -160,14 +167,16 @@ def build_setup(platform, project_name, framework, chip=""):
         return True
 
     if os.path.exists(setup_py):
-        setup_cmd = "python build_setup.py"
+        cmd = [params["python"], "build_setup.py"]
     else:
-        setup_cmd = "./build_setup.sh"
+        cmd = ["./build_setup.sh"]
 
     logger.info("Build setup ...")
-    cmd = f"cd {platform_root} && {setup_cmd} "
-    cmd += f"{project_name} {platform} {framework} {chip}"
-    ret = do_subprocess(cmd)
+    cmd += [project_name, platform, framework]
+    # See prepare_platform() above: chip is optional, only append when set.
+    if chip:
+        cmd.append(chip)
+    ret = do_subprocess(cmd, cwd=platform_root)
     if 0 != ret:
         return False
     return True
@@ -185,9 +194,12 @@ def cmake_configure(using_data, verbose=False):
     '''
     params = get_global_params()
     open_root = params["open_root"]
-    cmd = f"cmake -G Ninja {open_root} "
+    cmd = ["cmake", "-G", "Ninja", open_root]
     if verbose:
-        cmd += "-DCMAKE_VERBOSE_MAKEFILE=ON "
+        cmd.append("-DCMAKE_VERBOSE_MAKEFILE=ON")
+    # Baked into build.ninja at configure time, so -- unlike the subprocess
+    # call sites -- this cannot be corrected later from the environment.
+    cmd.append(f"-DTOS_PYTHON={params['python']}")
 
     project_name = using_data.get("CONFIG_PROJECT_NAME", "")
     app_root = params["app_root"]
@@ -224,11 +236,10 @@ def cmake_configure(using_data, verbose=False):
         f"-DTOS_PROJECT_BOARD={board_name}",
     ]
 
-    cmd += " ".join(defines)
+    cmd += defines
 
     build_path = params["app_build_path"]
-    cmake_cmd = f"cd {build_path} && {cmd}"
-    ret = do_subprocess(cmake_cmd)
+    ret = do_subprocess(cmd, cwd=build_path)
     if 0 != ret:
         return False
     return True
@@ -243,8 +254,7 @@ def ninja_build(build_path, verbose=False):
     if verbose:
         cmd += "--verbose "
 
-    ninja_cmd = f"cd {build_path} && {cmd}"
-    ret = do_subprocess(ninja_cmd)
+    ret = do_subprocess(cmd, cwd=build_path)
     if 0 != ret:
         return False
     return True
@@ -278,6 +288,50 @@ def copy_compile_commands(build_path):
         return True  # Don't fail the build if copy fails
 
 
+# {app_name}_{QIO|UA|UG}_{app_ver}.bin -- every platform's
+# build_example.py writes its final artifacts into .build/bin under this
+# rule (see platform/*/build_example.py).
+_ARTIFACT_RE = re.compile(r"^(?P<name>.+?)_(?P<kind>QIO|UA|UG)_(?P<ver>.+)\.bin$")
+
+
+def _prune_stale_bins(bin_dir, app_name, app_ver):
+    '''
+    Drop artifacts left by an earlier build whose PROJECT_NAME or
+    PROJECT_VERSION differed. Their file names carry the version, so a
+    version bump creates NEW files instead of overwriting the old ones,
+    and the copytree in check_bin_file would drag both versions into
+    dist/<app>_<ver>/.
+
+    Only top-level files matching <name>_<KIND>_<ver>.bin are touched;
+    debug/ and any platform extras are left alone.
+
+    os.remove rather than rm_rf: these are single files, and rm_rf
+    shells out to `del /F /Q` on Windows for no benefit here.
+    '''
+    logger = get_logger()
+    if not os.path.isdir(bin_dir):
+        return []
+    dropped = []
+    for entry in sorted(os.listdir(bin_dir)):
+        target = os.path.join(bin_dir, entry)
+        if not os.path.isfile(target):
+            continue
+        matched = _ARTIFACT_RE.match(entry)
+        if not matched:
+            continue
+        if (matched.group("name") == app_name
+                and matched.group("ver") == app_ver):
+            continue
+        try:
+            os.remove(target)
+        except OSError as e:
+            logger.warning(f"Cannot remove [{target}]: {e}")
+            continue
+        dropped.append(entry)
+        logger.info(f"Dropped stale artifact: {entry}")
+    return dropped
+
+
 def check_bin_file(using_data,):
     '''
     check bin file exists
@@ -297,6 +351,11 @@ def check_bin_file(using_data,):
     if not os.path.exists(app_bin_file):
         logger.error(f"Not found {app_bin_file}")
         return False
+
+    # This build's artifacts are confirmed present; now drop what an
+    # earlier PROJECT_NAME/PROJECT_VERSION left behind, or the copytree
+    # below would ship several versions in one dist directory.
+    _prune_stale_bins(app_bin_path, app_name, app_ver)
 
     dist_path = os.path.join(dist_root, f"{app_name}_{app_ver}")
     os.makedirs(dist_root, exist_ok=True)
@@ -323,12 +382,28 @@ def check_bin_file(using_data,):
     return True
 
 
-def build_project(verbose=False, log_file=None, log_file_append=False):
-    """Perform a build; if log_file is provided, output will be redirected to that file. If log_file_append is True, append to the file."""
+def build_project(verbose=False, log_file=None, log_file_append=False, *, prepare_only=False):
+    """Prepare the configured project and optionally build it, with optional log redirection."""
 
     def _run():
         logger = get_logger()
         check_proj_dir()
+
+        # export.{sh,ps1,bat} is always the entry point and already prepares
+        # the host tools; redo it here so a toolchain broken AFTER export
+        # (antivirus removed cmake, an interrupted sync) or a shell that never
+        # got export's PATH additions fails fast -- and self-heals -- instead
+        # of surfacing much later, or not until the final packaging step.
+        from tools.cli_command.cli_prepare import ensure_build_env
+        if not ensure_build_env():
+            logger.error("Build tools are missing or broken. "
+                         "Re-run export to repair.")
+            return False
+
+        # Platforms are separate repositories that only receive argv and the
+        # environment; hand them the region we just detected so they do not
+        # probe for it themselves.
+        export_country_code()
 
         if not env_check():
             logger.error("Env check error.")
@@ -360,6 +435,10 @@ def build_project(verbose=False, log_file=None, log_file_append=False):
             logger.error("Build setup error.")
             return False
         logger.info(f"Build setup for [{project_name}] success.")
+
+        if prepare_only:
+            logger.info(f"Build preparation for [{project_name}] completed.")
+            return True
 
         if not cmake_configure(using_data, verbose):
             logger.error("Cmake configure error.")
@@ -395,6 +474,9 @@ def build_project(verbose=False, log_file=None, log_file_append=False):
               type=click.Path(),
               default=None,
               help="Write build log to the specified file instead of terminal.")
-def cli(verbose, log_file):
-    ok = build_project(verbose, log_file)
+@click.option('--prepare-only',
+              is_flag=True, default=False,
+              help="Prepare dependencies and run platform build setup without compiling firmware.")
+def cli(verbose, log_file, prepare_only):
+    ok = build_project(verbose, log_file, prepare_only=prepare_only)
     sys.exit(0 if ok else 1)

@@ -1,40 +1,40 @@
 platforms:
-- name: T2
-  repo: https://github.com/tuya/TuyaOpen-T2
-  branch: master
-  commit: 910bc3c93de3c988f7edca7f4c0b8d9d95c2d7c7
-
 - name: T3
   repo: https://github.com/tuya/TuyaOpen-T3
   branch: master
-  commit: a8425530dcf866a24f4a992056bc9993a2742c10
+  commit: 2e265abc432de65c15010f13aeda45365898e274
 
 - name: LINUX
   repo: https://github.com/tuya/TuyaOpen-ubuntu
   branch: platform_ubuntu
-  commit: 98fe9dc649ee5415bc3142a41b95ae576eb04e83
+  commit: 47acd27cbbbb0ac9718b2711eb6309d84a8be1a2
 
 - name: T5AI
   repo: https://github.com/tuya/TuyaOpen-T5AI
   branch: master
-  commit: 29fcfd3d884a658ebff01c095ebcac859f55ce6b
+  commit: 5d1ec7d11659e59b7d90e2d041bfdccd628b9d4e
 
 - name: ESP32
   repo: https://github.com/tuya/TuyaOpen-esp32
   branch: master
-  commit: 824bd7291756d8f414a1c90de3063136df91460b
-
-- name: LN882H
-  repo: https://github.com/tuya/TuyaOpen-ln882h
-  branch: master
-  commit: 3132855d1873ce065059e3647be58f6b608c3a1f
-
-- name: BK7231X
-  repo: https://github.com/tuya/TuyaOpen-bk7231x
-  branch: master
-  commit: 8ad5239fd9482ad66eced11677a5e64dcb5e9b4b
+  commit: b4e609ba8a360b42c6e877bbc8860b9745ce188f
 
 - name: GD32
   repo: https://github.com/tuya/TuyaOpen-GigaDevice
   branch: master
-  commit: bcd898d7878ac9bea9f2a7419985afe14dd2c4d9
+  commit: 421c3f2d00fd16ae70575657f32c8431af44bb75
+
+- name: SIWX917
+  repo: https://github.com/tuya/TuyaOpen-SiliconLabs
+  branch: master
+  commit: 8092b5cbdac0367abbe997b64f57f75a1f16758d
+
+- name: T9
+  repo: https://github.com/tuya/TuyaOpen-T9
+  branch: master
+  commit: d74ea152d348eb4f23edeaf6d75ae7ffe5008e69
+
+- name: JIELI
+  repo: https://github.com/tuya/TuyaOpen-JieLi
+  branch: master
+  commit: 3b67b45e32e0dad8fb09816bfd0b1ca50b2771dd

@@ -40,8 +40,14 @@ ELSEIF (UNIX)
 	MESSAGE(STATUS "Now is UNIX-like OS's.")
 ENDIF ()
 
+# Set by tos.py to its own interpreter. The literal fallback keeps a
+# hand-run cmake working, and matches the pre-TOS_PYTHON behaviour.
+if(NOT TOS_PYTHON)
+    set(TOS_PYTHON python)
+endif()
+
 execute_process(
-    COMMAND python ${TOP_SOURCE_DIR}/tools/cmake/get_system_processor.py
+    COMMAND ${TOS_PYTHON} ${TOP_SOURCE_DIR}/tools/cmake/get_system_processor.py
     OUTPUT_VARIABLE OPEN_SYSTEM_PROCESSOR
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET
@@ -129,6 +135,37 @@ if(EXISTS "${TOP_SOURCE_DIR}/boards/${TOS_PROJECT_PLATFORM}/${TOS_PROJECT_BOARD}
     add_subdirectory("${TOP_SOURCE_DIR}/boards/${TOS_PROJECT_PLATFORM}/${TOS_PROJECT_BOARD}")
 endif()
 
+# Add tuyaopen-core after the board target so its public include and link
+# interfaces are available to all components below.
+include(${TOP_SOURCE_DIR}/tuyaopen-core/tuyaopen-core.cmake)
+# Core is vendored upstream code: platform warning policies (some platforms
+# pass -Werror) must not turn its warnings into build failures.
+foreach(c ${TUYAOPEN_CORE_LIBS})
+    target_compile_options(${c} PRIVATE -Wno-error)
+endforeach()
+# Core headers and the platform include path feed tuyaopen-headers. The ops
+# contract headers (core_api_ops.h, core_kv_ops.h, core_netif_ops.h, ...) live
+# in one place for every platform.
+target_include_directories(tuyaopen-headers INTERFACE
+    ${TOP_BINARY_DIR}/include
+    ${TOP_SOURCE_DIR}/src/common/include
+    ${TOP_SOURCE_DIR}/tuyaopen-core/port/tuyaopen/interface
+    ${PLATFORM_PUBINC}
+)
+# Optional platform-owned lwIP view for core translation units only (it must
+# not leak into the platform lwIP build through PLATFORM_PUBINC).
+if(PLATFORM_CORE_LWIP_VIEW)
+    target_include_directories(tuyaopen-headers INTERFACE ${PLATFORM_CORE_LWIP_VIEW})
+elseif(TARGET liblwip)
+    target_include_directories(tuyaopen-headers INTERFACE $<TARGET_PROPERTY:liblwip,INTERFACE_INCLUDE_DIRECTORIES>)
+endif()
+# Link retained components against tuyaopen-core.
+foreach(c ${COMPONENT_LIBS})
+    target_link_libraries(${c} PRIVATE tuyaopen-core tuyaopen-headers)
+    # Pre-include the compatibility header for upstream tal_* APIs.
+    target_compile_options(${c} PRIVATE -include tal_compat.h)
+endforeach()
+
 # add arduino src
 if(TOS_FRAMEWORK STREQUAL "arduino")
     include(${TOP_SOURCE_DIR}/arduino-tuyaopen/CMakeLists.txt)
@@ -143,11 +180,15 @@ list(APPEND HEADER_DIR ${COMPONENT_PUBINC})
 deal_with_components("${COMPONENT_LIBS}" "${HEADER_DIR}")
 
 # build components_all lib
-set(COMPONENTS_ALL_LIB "tuyaos")
+set(COMPONENTS_ALL_LIB "tuyaopen")
 set(all_need)
 foreach(c ${COMPONENT_LIBS})
     list(APPEND all_need $<TARGET_OBJECTS:${c}>)
 endforeach(c)
+# Add core objects to the aggregate library.
+foreach(c ${TUYAOPEN_CORE_LIBS})
+    list(APPEND all_need $<TARGET_OBJECTS:${c}>)
+endforeach()
 add_library(${COMPONENTS_ALL_LIB} STATIC ${all_need})
 
 
@@ -160,7 +201,21 @@ if(NOT DEFINED CONFIG_PROJECT_VERSION)
     set(CONFIG_PROJECT_VERSION "1.0.0")
 endif()
 set(EXAMPLE_LIB "tuyaapp")
-list(APPEND PLATFORM_NEED_HDIR ${COMPONENT_PUBINC})
+list(APPEND PLATFORM_NEED_HDIR ${COMPONENT_PUBINC} ${TOP_SOURCE_DIR}/tuyaopen-core/port/tuyaopen/interface)
+# Export core include paths to the platform build.
+foreach(_core_lib ${TUYAOPEN_CORE_LIBS})
+    get_target_property(_core_lib_incs ${_core_lib} INTERFACE_INCLUDE_DIRECTORIES)
+    if(_core_lib_incs)
+        foreach(_inc ${_core_lib_incs})
+            string(REGEX REPLACE "^\\$<BUILD_INTERFACE:(.*)>$" "\\1" _inc "${_inc}")
+            string(REGEX REPLACE "^\\$<INSTALL_INTERFACE:.*>$" "" _inc "${_inc}")
+            if(_inc AND IS_DIRECTORY "${_inc}")
+                list(APPEND PLATFORM_NEED_HDIR "${_inc}")
+            endif()
+        endforeach()
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES PLATFORM_NEED_HDIR)
 string(REPLACE ";" " " PLATFORM_NEED_HDIR "${PLATFORM_NEED_HDIR}")
 set(PLATFORM_NEED_LIBS "${EXAMPLE_LIB} ${COMPONENTS_ALL_LIB}")
 if(TOS_FRAMEWORK STREQUAL "arduino")
@@ -175,6 +230,10 @@ target_include_directories(${EXAMPLE_LIB}
     ${HEADER_DIR}
     )
 target_link_libraries(${EXAMPLE_LIB} ${COMPONENTS_ALL_LIB})
+# Link the application against tuyaopen-core.
+target_link_libraries(${EXAMPLE_LIB} tuyaopen-core tuyaopen-headers)
+# Pre-include the compatibility header for upstream tal_* APIs.
+target_compile_options(${EXAMPLE_LIB} PRIVATE -include tal_compat.h)
 
 ########################################
 # Generate build parameters file
@@ -198,7 +257,7 @@ include("${TOP_SOURCE_DIR}/tools/kconfiglib/gen_build_param.cmake")
 ########################################
 set(BUILD_COMMAND "./build_example.sh")
 if(EXISTS "${TOP_SOURCE_DIR}/platform/${TOS_PROJECT_PLATFORM}/build_example.py")
-    set(BUILD_COMMAND python -u ./build_example.py)
+    set(BUILD_COMMAND ${TOS_PYTHON} -u ./build_example.py)
 endif()
 
 add_custom_target(example

@@ -6,9 +6,11 @@ import sys
 import json
 import yaml
 import click
+import shlex
 import datetime
 import platform
 import logging
+import subprocess
 import contextlib
 from typing import List
 
@@ -140,7 +142,12 @@ def redirect_stdout_stderr_to(filepath, encoding="utf-8", append=False):
 def set_global_params():
     global GLOBAL_PARAMS
 
-    GLOBAL_PARAMS["python"] = os.environ.get("OPEN_SDK_PYTHON", "python")
+    # Children must run under the SAME interpreter as tos.py. A bare
+    # "python" resolves through PATH, which on Windows reaches uv's base
+    # interpreter (.tools/python/<ver>/) rather than .venv, where the SDK's
+    # dependencies live -- so the child dies on ModuleNotFoundError.
+    GLOBAL_PARAMS["python"] = (
+        os.environ.get("OPEN_SDK_PYTHON") or sys.executable)
     open_root = os.path.dirname(os.path.abspath(sys.argv[0]))
     app_root = os.getcwd()
 
@@ -284,6 +291,20 @@ def get_country_code():
     return set_country_code()
 
 
+def export_country_code() -> str:
+    '''
+    Publish the detected region to child processes via OPEN_COUNTRY_CODE.
+
+    Platforms are separate repositories and cannot call into the SDK, so
+    without this they re-detect on their own -- historically over the
+    network. "" is indistinguishable from unset, so export a definite
+    value; a child treats any non-empty value as authoritative.
+    '''
+    code = get_country_code() or "Other"
+    os.environ["OPEN_COUNTRY_CODE"] = code
+    return code
+
+
 RUNNING_ENV = ""
 
 
@@ -393,20 +414,50 @@ def parse_yaml(yaml_file: str) -> dict:
         return {}
 
 
-def do_subprocess(cmd: str) -> int:
+def do_subprocess(cmd, cwd: str = None) -> int:
+    '''
+    Run cmd and return its exit code (0 == success).
+
+    cmd may be a str (run through the shell, kept for call sites not yet
+    migrated) or a list/tuple of args (run directly, shell=False -- no
+    shell means no injection risk from an unquoted/unsanitized argument,
+    e.g. a project or platform name containing shell metacharacters).
+
+    Pass the working directory as cwd rather than prefixing the command
+    with "cd <dir> &&". On Windows, os.system runs via `cmd.exe /c`,
+    whose `cd` does not switch drives without /d, so a cross-drive
+    "cd D:\\sdk && ..." silently ran in the original directory. Handing
+    cwd to the process also means the directory never goes through the
+    shell, so paths containing spaces stop breaking -- true for both the
+    str and list forms, since neither prefixes a "cd".
+
+    KeyboardInterrupt is deliberately not caught: Ctrl-C during a build
+    should abort the whole command, not report a build failure and move
+    on to the next step.
+    '''
     logger = get_logger()
 
     if not cmd:
         logger.warning("Subprocess cmd is empty.")
         return 0
 
+    if isinstance(cmd, (list, tuple)):
+        printable = " ".join(shlex.quote(str(c)) for c in cmd)
+        logger.info(f">>> subprocess >>>\n{printable}")
+        try:
+            return subprocess.call(cmd, shell=False, cwd=cwd)
+        except Exception as e:
+            logger.error(f"Do subprocess error: {str(e)}")
+            logger.info(f"do subprocess: {printable}")
+            return 1
+
     logger.info(f">>> subprocess >>>\n{cmd}")
 
-    ret = 1  # 0 means success
     try:
-        ret = os.system(cmd)
+        return subprocess.call(cmd, shell=True, cwd=cwd)
     except Exception as e:
+        # Usually a missing or invalid cwd, which the old shell-level
+        # `cd` reported as a non-zero exit instead of raising.
         logger.error(f"Do subprocess error: {str(e)}")
         logger.info(f"do subprocess: {cmd}")
         return 1
-    return ret

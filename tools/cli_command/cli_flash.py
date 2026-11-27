@@ -8,6 +8,7 @@ import re
 import sys
 import click
 import subprocess
+import locale
 
 from tools.cli_command.util import (
     get_logger, get_global_params, check_proj_dir,
@@ -116,19 +117,57 @@ def _do_flash_pty(cmd: str) -> int:
     return proc.returncode
 
 
+def _decode_stream_line(raw) -> str:
+    """Decode a stream line from subprocess, handling UTF-8, GBK/CP936, and malformed bytes."""
+    if isinstance(raw, str):
+        return raw.rstrip('\r\n')
+    raw = raw.rstrip(b'\r\n')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        pass
+    if sys.platform == "win32":
+        pref = locale.getpreferredencoding(False) or 'utf-8'
+        try:
+            return raw.decode(pref)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return raw.decode('utf-8', errors='replace')
+
+
+def _safe_print(line: str) -> None:
+    """Safely print a string to stdout, handling terminal encoding limitations (e.g. \\ufffd on CP936)."""
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+        if hasattr(sys.stdout, 'buffer'):
+            sys.stdout.buffer.write(line.encode(encoding, errors='replace') + b'\n')
+            sys.stdout.buffer.flush()
+        else:
+            print(line.encode('ascii', errors='replace').decode('ascii'), flush=True)
+
+
 def _do_flash_pipe(cmd: str) -> int:
     logger = get_logger()
     last_pct = -1
     on_progress_line = False
 
+    # On Windows, configure stdout to replace unencodable characters instead of crashing
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(errors="replace")
+        except Exception:
+            pass
+
     try:
         proc = subprocess.Popen(
             cmd, shell=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
+            bufsize=1,
         )
-        for line in proc.stdout:
-            line = line.rstrip('\n').rstrip('\r')
+        for raw_line in proc.stdout:
+            line = _decode_stream_line(raw_line)
 
             m = _PROGRESS_RE.match(line)
             if m:
@@ -145,14 +184,14 @@ def _do_flash_pipe(cmd: str) -> int:
                 if on_progress_line:
                     sys.stdout.write('\n')
                     on_progress_line = False
-                print(f"[phase] {mp.group(1)}")
+                _safe_print(f"[phase] {mp.group(1)}")
                 last_pct = -1
                 continue
 
             if on_progress_line:
                 sys.stdout.write('\n')
                 on_progress_line = False
-            print(line)
+            _safe_print(line)
 
         if on_progress_line:
             sys.stdout.write('\n')
@@ -182,9 +221,11 @@ def check_bin_file(using_data) -> bool:
 
 def _get_bin_file(using_data) -> str:
     params = get_global_params()
-    bin_path = params["app_bin_path"]
-    project_name = using_data["CONFIG_PROJECT_NAME"]
-    project_ver = using_data["CONFIG_PROJECT_VERSION"]
+    bin_path = params.get("app_bin_path", "")
+    project_name = using_data.get("CONFIG_PROJECT_NAME", "")
+    project_ver = using_data.get("CONFIG_PROJECT_VERSION", "")
+    if not bin_path or not project_name:
+        return ""
     return os.path.join(bin_path, f"{project_name}_QIO_{project_ver}.bin")
 
 
@@ -202,12 +243,13 @@ def _try_platform_flash(using_data, debug: bool, port: str, baud: int):
 
     Returns None to fall back to tyutool; True/False for bridge result.
     """
+    platform = using_data.get("CONFIG_PLATFORM_CHOICE", "")
     bridge_path = _get_platform_bridge_path(using_data)
+
     if not os.path.isfile(bridge_path) or os.path.getsize(bridge_path) == 0:
         return None
 
     logger = get_logger()
-    platform = using_data["CONFIG_PLATFORM_CHOICE"]
     if not download_platform(platform):
         logger.error("Download platform error.")
         return False
@@ -228,6 +270,7 @@ def _try_platform_flash(using_data, debug: bool, port: str, baud: int):
 
     params = get_global_params()
     logger.info(f"Using platform flash bridge: {platform}/platform_flash_bridge.py")
+
     result = bridge.platform_flash(
         using_data=using_data,
         binfile=_get_bin_file(using_data),

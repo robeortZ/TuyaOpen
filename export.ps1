@@ -1287,11 +1287,15 @@ function Invoke-TuyaPythonInstallAttempt {
         [Parameter(Mandatory)][string]$UvExe,
         [Parameter(Mandatory)][string]$Version,
         [Parameter(Mandatory)][string]$InstallDir,
-        [Parameter(Mandatory)][string]$Source
+        [Parameter(Mandatory)][string]$Source,
+        # Route uv through the progress parser instead of letting it write to
+        # the console: used for an attempt that still has a fallback left, so a
+        # recoverable mirror failure shows a summary line, not uv's error chain.
+        [switch]$Streamed
     )
     Reset-TuyaUvDiag
     Write-TuyaOpenInfo "[TuyaOpen] Installing Python $Version from $Source..."
-    if ($script:TuyaOpenIdeHost) {
+    if ($script:TuyaOpenIdeHost -or $Streamed) {
         return (Invoke-TuyaUvPythonInstallWithIdeProgress -UvExe $UvExe -Version $Version -InstallDir $InstallDir)
     }
     Invoke-TuyaUvNative -UvExe $UvExe -WithProgress -ArgumentList @(
@@ -1322,12 +1326,15 @@ function Install-TuyaPython {
         $env:UV_PYTHON_INSTALL_MIRROR = $script:TuyaPythonInstallMirrorCn
         Write-TuyaOpenDebug "[TuyaOpen] Python mirror URL: $($script:TuyaPythonInstallMirrorCn)"
         try {
-            $exitCode = Invoke-TuyaPythonInstallAttempt -UvExe $UvExe -Version $version -InstallDir $installDir -Source 'npmmirror (CN mirror)'
+            $exitCode = Invoke-TuyaPythonInstallAttempt -UvExe $UvExe -Version $version -InstallDir $installDir -Source 'npmmirror (CN mirror)' -Streamed
         } finally {
             Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
         }
         if ($exitCode -ne 0) {
-            Write-TuyaOpenInfo "[TuyaOpen] CN Python mirror failed (exit $exitCode); falling back to default source (GitHub)..."
+            $cnReason = if (Test-TuyaUvDiagIsNetwork) { 'network error' } else { "exit $exitCode" }
+            Write-TuyaOpenInfo "[TuyaOpen] CN Python mirror failed ($cnReason); falling back to default source (GitHub)..."
+            # uv's full error chain is noise on a recoverable fallback; keep it for -v.
+            if ($script:TuyaOpenVerbose) { Write-TuyaUvDiag }
             $exitCode = Invoke-TuyaPythonInstallAttempt -UvExe $UvExe -Version $version -InstallDir $installDir -Source 'GitHub (default)'
         }
     } else {
@@ -1667,6 +1674,23 @@ function Complete-TuyaUvSyncProgress {
     }
 }
 
+function Write-TuyaUvLockContentionHint {
+    <#
+        uv serializes .venv access via an OS-level lock on .venv\.lock and waits
+        for a busy lock silently (nothing is printed without -v), which looks
+        like a hang. A leftover .lock FILE after a crash is normal and harmless;
+        only a live uv process holding the lock blocks us.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    Write-TuyaOpenInfo "[TuyaOpen] $Reason"
+    Write-TuyaOpenInfo "           uv waits silently for the venv lock: $(Join-Path $Root '.venv\.lock')"
+    Write-TuyaOpenInfo '           Likely another TuyaOpen/uv session holds it. Check: Get-Process uv'
+    Write-TuyaOpenInfo '           Close other sessions or stop stray uv processes, then re-run: . .\export.ps1'
+}
+
 function Invoke-TuyaUvSyncWithProgress {
     param(
         [Parameter(Mandatory)][string]$UvExe,
@@ -1675,6 +1699,10 @@ function Invoke-TuyaUvSyncWithProgress {
     )
 
     Reset-TuyaUvDiag
+    $priorUv = @(Get-Process -Name uv -ErrorAction SilentlyContinue)
+    if ($priorUv.Count -gt 0) {
+        Write-TuyaUvLockContentionHint -Root $Root -Reason "Another uv process is already running (PID: $($priorUv.Id -join ', ')); dependency sync may pause until it finishes."
+    }
     $syncPlan = Get-TuyaUvSyncPlan
     $syncSrc = if ($syncPlan.UseAliyunMirror) { 'Aliyun PyPI mirror (CN)' } else { 'PyPI (default)' }
     Write-TuyaOpenInfo "[TuyaOpen] Syncing $TotalPackages Python dependencies from $syncSrc..."
@@ -1700,18 +1728,31 @@ function Invoke-TuyaUvSyncWithProgress {
         $env:UV_NO_PROGRESS = '1'
 
         $uvLines = [System.Collections.Generic.List[string]]::new()
+        # A sync blocked on the venv lock produces no output at all: watch for
+        # total silence after start and explain the wait once (see hint above).
+        $lockWatch = @{ StartedAt = [datetime]::UtcNow; GotOutput = $false; Warned = $false }
         $onUvLine = {
             param($line)
+            $lockWatch.GotOutput = $true
             if (-not $line) { return }
             $uvLines.Add($line)
             Add-TuyaUvDiagLine -Line $line
             Update-TuyaUvSyncFromUvLine -Line $line -TotalPackages $TotalPackages -State $progressState
         }
+        $onLockPoll = {
+            if ($lockWatch.Warned -or $lockWatch.GotOutput) { return }
+            if (([datetime]::UtcNow - $lockWatch.StartedAt).TotalSeconds -lt 10) { return }
+            $lockWatch.Warned = $true
+            if ($progressState.UseInline -and $progressState.Started -and -not $progressState.NewlineDone) {
+                Write-Host ''
+            }
+            Write-TuyaUvLockContentionHint -Root $Root -Reason 'uv sync has produced no output for 10+ seconds; it may be waiting to acquire the venv lock.'
+        }
 
         try {
             Write-TuyaUvSyncProgressUpdate -Current 0 -Total $TotalPackages -State $progressState
             $exitCode = Invoke-TuyaProcessStreamLines -Exe $UvExe -ArgumentList $syncArgs `
-                -WorkingDirectory $Root -OnLine $onUvLine
+                -WorkingDirectory $Root -OnLine $onUvLine -OnPoll $onLockPoll
             if ($exitCode -ne 0 -and $uvLines.Count -gt 0) {
                 Write-TuyaOpenInfo '[TuyaOpen] uv sync output:'
                 foreach ($uvLine in $uvLines) {
@@ -1794,6 +1835,8 @@ function Invoke-TuyaSetupVenv {
     $venvPath = Join-Path $Root '.venv'
     $venvPy   = Join-Path $venvPath 'Scripts\python.exe'
     $marker   = Get-TuyaVenvMarkerPath -VenvPath $venvPath
+    $syncStamp = Join-Path $venvPath '.uv-sync-ok'
+    $createdVenv = $false
 
     if (-not (Test-TuyaUvManagedVenv -VenvPath $venvPath) -or -not (Test-Path -LiteralPath $venvPy -PathType Leaf)) {
         Write-TuyaOpenInfo '[TuyaOpen] Creating .venv...'
@@ -1810,28 +1853,55 @@ function Invoke-TuyaSetupVenv {
             Write-TuyaOpenFailureHint -Stage Venv -Summary 'Cannot write venv marker.' -Cause $marker -NextSteps @('Check .venv permissions', 'Re-run: . .\export.ps1')
             Stop-TuyaOpenExport 1
         }
+        $createdVenv = $true
         Write-TuyaOpenDebug '[TuyaOpen] .venv created.'
     }
 
-    Push-Location $Root
-    try {
-        Write-TuyaOpenStage -StageId 'sync'
-        $pkgCount = Get-TuyaUvLockPackageCount -LockPath (Join-Path $Root 'uv.lock')
-        $syncRc = Invoke-TuyaUvSyncWithProgress -UvExe $UvExe -Root $Root -TotalPackages $pkgCount
-        if ($syncRc -ne 0) {
-            $cause = 'uv sync --frozen failed.'
-            if ($script:TuyaUvDiag.Count -gt 0) {
-                if (Test-TuyaUvDiagIsNetwork) {
-                    $cause = 'network error while syncing dependencies (check connection/proxy; see uv sync output above)'
-                } else {
-                    $cause = 'dependency resolution or uv sync failed (see uv sync output above)'
-                }
-            }
-            Write-TuyaOpenFailureHint -Stage Sync -Summary 'Dependency sync failed.' -Cause $cause -NextSteps @('Ensure uv.lock matches pyproject.toml', 'Check network, then re-run: . .\export.ps1')
-            Stop-TuyaOpenExport 1
+    # Warm start: skip sync only when a PREVIOUS sync SUCCEEDED (the .uv-sync-ok
+    # stamp is written only after uv sync returns 0) and uv.lock has not changed
+    # since. The stamp is deliberately separate from the venv marker: the marker
+    # is written when the venv is first created (before sync), so keying the skip
+    # on it would make a failed/interrupted first sync permanently skip sync on
+    # every later run, leaving dependencies (e.g. cmake) half-installed.
+    # TUYAOPEN_EXPORT_VERBOSE=1 forces a full sync (self-repair escape hatch).
+    $needSync = $true
+    if (-not $createdVenv -and -not $script:TuyaOpenVerbose) {
+        $lockStamp = $null
+        $syncStampTime = $null
+        try { $lockStamp     = (Get-Item -LiteralPath (Join-Path $Root 'uv.lock') -ErrorAction Stop).LastWriteTimeUtc } catch {}
+        try { $syncStampTime = (Get-Item -LiteralPath $syncStamp -ErrorAction Stop).LastWriteTimeUtc } catch {}
+        if ($null -ne $lockStamp -and $null -ne $syncStampTime -and $lockStamp -le $syncStampTime) {
+            $needSync = $false
         }
-        Write-TuyaOpenDebug '[TuyaOpen] Dependencies synced.'
-    } finally { Pop-Location }
+    }
+
+    if ($needSync) {
+        Push-Location $Root
+        try {
+            Write-TuyaOpenStage -StageId 'sync'
+            $pkgCount = Get-TuyaUvLockPackageCount -LockPath (Join-Path $Root 'uv.lock')
+            $syncRc = Invoke-TuyaUvSyncWithProgress -UvExe $UvExe -Root $Root -TotalPackages $pkgCount
+            if ($syncRc -ne 0) {
+                $cause = 'uv sync --frozen failed.'
+                if ($script:TuyaUvDiag.Count -gt 0) {
+                    if (Test-TuyaUvDiagIsNetwork) {
+                        $cause = 'network error while syncing dependencies (check connection/proxy; see uv sync output above)'
+                    } else {
+                        $cause = 'dependency resolution or uv sync failed (see uv sync output above)'
+                    }
+                }
+                Write-TuyaOpenFailureHint -Stage Sync -Summary 'Dependency sync failed.' -Cause $cause -NextSteps @('Ensure uv.lock matches pyproject.toml', 'Check network, then re-run: . .\export.ps1')
+                Stop-TuyaOpenExport 1
+            }
+            Write-TuyaOpenDebug '[TuyaOpen] Dependencies synced.'
+        } finally { Pop-Location }
+        # Mark sync success (only reached when syncRc -eq 0). Writing the file
+        # sets its mtime to now, which the warm-start check above compares to uv.lock.
+        Write-TuyaMarkerFile -Path $syncStamp -Content ("synced=" + ([datetime]::UtcNow.ToString('o'))) | Out-Null
+    } else {
+        Write-TuyaOpenStage -StageId 'sync'
+        Write-TuyaOpenInfo '[TuyaOpen] Python dependencies up to date (uv.lock unchanged); skipping sync.'
+    }
 
     if (-not (Test-Path -LiteralPath $venvPy -PathType Leaf)) {
         Write-TuyaOpenFailureHint -Stage Sync -Summary '.venv Python missing after sync.' -Cause $venvPy -NextSteps @('Remove .venv and re-run: . .\export.ps1')
@@ -1973,6 +2043,10 @@ function Register-TuyaOpenCommandHelpers {
         Remove-Item Env:OPEN_SDK_MAKE      -ErrorAction SilentlyContinue
         Remove-Item Env:OPEN_SDK_UV        -ErrorAction SilentlyContinue
         Remove-Item Env:TUYAOPEN_ENV_ACTIVE -ErrorAction SilentlyContinue
+        if ($env:_OLD_TUYA_PYTHONHOME) {
+            $env:PYTHONHOME = $env:_OLD_TUYA_PYTHONHOME
+            Remove-Item Env:_OLD_TUYA_PYTHONHOME -ErrorAction SilentlyContinue
+        }
         Restore-TuyaOpenPrompt
         Remove-Item 'function:\tos.py'     -Force -ErrorAction SilentlyContinue
         Remove-Item 'function:\deactivate' -Force -ErrorAction SilentlyContinue
@@ -1987,6 +2061,15 @@ function Register-TuyaOpenCommandHelpers {
 
 function Invoke-TuyaExportSetupCore {
     param([Parameter(Mandatory)][string]$Root)
+    # An inherited PYTHONHOME (conda or another Python distribution active in
+    # the launching shell) breaks startup of every python this script and the
+    # venv run. Clear it like a standard venv activate does; deactivate
+    # restores it.
+    if ($env:PYTHONHOME) {
+        $env:_OLD_TUYA_PYTHONHOME = $env:PYTHONHOME
+        Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+        Write-TuyaOpenDebug '[TuyaOpen] Cleared inherited PYTHONHOME (deactivate restores it).'
+    }
     $coldKind = Get-TuyaExportColdStartKind -Root $Root
     Write-TuyaExportColdStartHint -Kind $coldKind
     Invoke-TuyaRegionDetect
@@ -2040,6 +2123,7 @@ function Write-TuyaCmdEnvBat {
         "set `"OPEN_SDK_MAKE_BIN=$($env:OPEN_SDK_MAKE_BIN)`"",
         "set `"OPEN_SDK_MAKE=$($env:OPEN_SDK_MAKE)`"",
         "set `"VIRTUAL_ENV=$($env:VIRTUAL_ENV)`"",
+        'set "PYTHONHOME="',
         'set "TUYAOPEN_ENV_ACTIVE=1"'
     ) | Set-Content -LiteralPath $OutputPath -Encoding ASCII
 }
@@ -2064,7 +2148,13 @@ try {
     if (-not (Test-TuyaGitAvailable)) { Stop-TuyaOpenExport 1 }
     Set-Location $openRoot
 
-    if (Invoke-TuyaGuardActive -Root $openRoot) { return }
+    if (Invoke-TuyaGuardActive -Root $openRoot) {
+        # Env vars may be inherited from a parent process, but functions are
+        # session-local: re-register tos.py / deactivate so this shell works.
+        Register-TuyaOpenCommandHelpers
+        Install-TuyaOpenPromptIndicator
+        return
+    }
 
     $venvPython = Invoke-TuyaExportSetupCore -Root $openRoot
     Register-TuyaOpenCommandHelpers

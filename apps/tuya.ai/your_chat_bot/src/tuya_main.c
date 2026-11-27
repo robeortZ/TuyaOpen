@@ -24,16 +24,18 @@
 #include "tuya_iot_dp.h"
 #include "netmgr.h"
 #include "tkl_output.h"
+#include "tkl_ota.h"
 #include "tal_cli.h"
 #include "tuya_authorize.h"
 #if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
 #include "netconn_wifi.h"
-#else
-// Stub WiFi functions for non-WiFi platforms (e.g., Ubuntu with wired)
-#include "tkl_wifi_stub.h"
+#include "tkl_wifi.h"
 #endif
 #if defined(ENABLE_WIRED) && (ENABLE_WIRED == 1)
 #include "netconn_wired.h"
+#endif
+#if defined(ENABLE_CELLULAR) && (ENABLE_CELLULAR == 1)
+#include "netconn_cellular.h"
 #endif
 #if defined(ENABLE_LIBLWIP) && (ENABLE_LIBLWIP == 1)
 #include "lwip_init.h"
@@ -43,6 +45,9 @@
 
 #include "app_chat_bot.h"
 #include "reset_netcfg.h"
+#if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
+#include "ai_ui_manage.h"
+#endif
 
 #if defined(ENABLE_BATTERY) && (ENABLE_BATTERY == 1)
 #include "app_battery.h"
@@ -166,6 +171,10 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
     case TUYA_EVENT_BIND_START:
         PR_INFO("Device Bind Start!");
 
+#if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
+        ai_ui_disp_msg(AI_UI_DISP_NETCFG_BEGIN, NULL, 0);
+#endif
+
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
         ai_audio_player_alert(AI_AUDIO_ALERT_NETWORK_CFG);
 #endif
@@ -182,11 +191,18 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
     } break;
 
     case TUYA_EVENT_BIND_TOKEN_ON:
+#if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
+        ai_ui_disp_msg(AI_UI_DISP_NETCFG_TOKEN_RECEIVED, NULL, 0);
+#endif
         break;
 
     /* MQTT with tuya cloud is connected, device online */
     case TUYA_EVENT_MQTT_CONNECTED:
         PR_INFO("Device MQTT Connected!");
+
+#if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
+        ai_ui_disp_msg(AI_UI_DISP_NETCFG_COMPLETE, NULL, 0);
+#endif
 
         static uint8_t first = 1;
         if (first) {
@@ -198,11 +214,13 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
 #endif
             ai_audio_volume_upload();
         }
+        app_chat_bot_set_online(TRUE); // cloud online -> AP associated, allow ULP descent
         break;
 
     /* MQTT with tuya cloud is disconnected, device offline */
     case TUYA_EVENT_MQTT_DISCONNECT:
         PR_INFO("Device MQTT DisConnected!");
+        app_chat_bot_set_online(FALSE); // offline -> pin ACTIVE
         break;
 
     /* RECV upgrade request */
@@ -219,6 +237,10 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
     case TUYA_EVENT_RESET: {
         tuya_reset_type_t reset_type = (tuya_reset_type_t)event->value.asInteger;
         PR_INFO("Device Reset:%d", reset_type);
+
+#if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
+        ai_ui_disp_msg(AI_UI_DISP_NETCFG_RESET, NULL, 0);
+#endif
 
         // TUYA_RESET_TYPE_FACTORY, TUYA_RESET_TYPE_REMOTE_FACTORY, TUYA_RESET_TYPE_DATA_FACTORY
         // Need remove the device application data from the kv store
@@ -282,6 +304,14 @@ bool user_network_check(void)
     return status == NETMGR_LINK_DOWN ? false : true;
 }
 
+/* Platform OTA callbacks injected into core; without them tal_ota_* reports
+ * OPRT_NOT_SUPPORTED. */
+static const TAL_OTA_CBS_T s_ota_cbs = {
+    .start_notify = tkl_ota_start_notify,
+    .data_process = tkl_ota_data_process,
+    .end_notify   = tkl_ota_end_notify,
+};
+
 void user_main(void)
 {
     int ret = OPRT_OK;
@@ -314,6 +344,9 @@ void user_main(void)
     tal_time_service_init();
     tal_cli_init();
     tuya_authorize_init();
+
+    /* Register before the cloud connection so OTA commands reach the platform. */
+    tal_ota_register_cbs(&s_ota_cbs);
 
     reset_netconfig_start();
 
@@ -348,6 +381,9 @@ void user_main(void)
 #if defined(ENABLE_WIRED) && (ENABLE_WIRED == 1)
     type |= NETCONN_WIRED;
 #endif
+#if defined(ENABLE_CELLULAR) && (ENABLE_CELLULAR == 1)
+    type |= NETCONN_CELLULAR;
+#endif
     netmgr_init(type);
 #if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
     netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_NETCFG, &(netcfg_args_t){.type = NETCFG_TUYA_BLE | NETCFG_TUYA_WIFI_AP});
@@ -375,7 +411,11 @@ void user_main(void)
     /* Start tuya iot task */
     tuya_iot_start(&ai_client);
 
+#if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1) && \
+    !(defined(ENABLE_APP_LOWPOWER) && (ENABLE_APP_LOWPOWER == 1))
+    /* With app low-power enabled, app_chat_bot_init manages Wi-Fi power saving per chat mode. */
     tkl_wifi_set_lp_mode(0, 0);
+#endif
 
     reset_netconfig_check();
 
@@ -424,7 +464,6 @@ void tuya_app_main(void)
     thrd_param.thrdname     = "tuya_app_main";
     /* Stack must be internal DRAM: esp_partition_mmap / flash pause cache (ESP-SR) asserts
      * esp_task_stack_is_sane_cache_disabled() — PSRAM stacks fail that check (see IDF cache_utils.c). */
-    thrd_param.psram_mode   = 0;
     tal_thread_create_and_start(&ty_app_thread, NULL, NULL, tuya_app_thread, NULL, &thrd_param);
 }
 #endif

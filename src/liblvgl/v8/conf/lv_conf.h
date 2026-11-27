@@ -28,7 +28,9 @@
  *====================*/
 
 /*Color depth: 1 (1 byte per pixel), 8 (RGB332), 16 (RGB565), 32 (ARGB8888)*/
-#if defined (LVGL_V8_COLOR_DEPTH_16) && (LVGL_V8_COLOR_DEPTH_16 == 1)
+#ifdef LVGL_COLOR_DEPTH
+#define LV_COLOR_DEPTH LVGL_COLOR_DEPTH
+#elif defined (LVGL_V8_COLOR_DEPTH_16) && (LVGL_V8_COLOR_DEPTH_16 == 1)
 #define LV_COLOR_DEPTH 16
 #elif defined (LVGL_V8_COLOR_DEPTH_24) && (LVGL_V8_COLOR_DEPTH_24 == 1)
 #define LV_COLOR_DEPTH 24
@@ -756,7 +758,13 @@
 #define LV_USE_GIF 1
 
 /*QR code library*/
-#define LV_USE_QRCODE 1
+#ifndef LV_USE_QRCODE
+    #ifdef CONFIG_LV_USE_QRCODE
+        #define LV_USE_QRCODE CONFIG_LV_USE_QRCODE
+    #else
+        #define LV_USE_QRCODE 0
+    #endif
+#endif
 
 /*FreeType library*/
 #define LV_USE_FREETYPE 0

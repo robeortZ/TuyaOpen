@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file lv_conf.h
  * Configuration file for v9.1.0
  */
@@ -34,7 +34,13 @@
  *====================*/
 
 /*Color depth: 1 (I1), 8 (L8), 16 (RGB565), 24 (RGB888), 32 (XRGB8888)*/
+#ifdef LVGL_COLOR_DEPTH
+#define LV_COLOR_DEPTH LVGL_COLOR_DEPTH
+#else
+#ifndef LV_COLOR_DEPTH
 #define LV_COLOR_DEPTH 16
+#endif
+#endif
 
 #define LV_COLOR_16_SWAP    0
 
@@ -60,7 +66,7 @@
 
 #if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
     /*Size of the memory available for `lv_malloc()` in bytes (>= 2kB)*/
-    #define LV_MEM_SIZE (64 * 1024U)          /*[bytes]*/
+    #define LV_MEM_SIZE (256 * 1024U)          /*[bytes]*/
 
     /*Size of the memory expand for `lv_malloc()` in bytes*/
     #define LV_MEM_POOL_EXPAND_SIZE 0
@@ -806,7 +812,13 @@
 #define LV_USE_RLE 0
 
 /*QR code library*/
-#define LV_USE_QRCODE 0
+#ifndef LV_USE_QRCODE
+    #ifdef CONFIG_LV_USE_QRCODE
+        #define LV_USE_QRCODE CONFIG_LV_USE_QRCODE
+    #else
+        #define LV_USE_QRCODE 0
+    #endif
+#endif
 
 /*Barcode code library*/
 #define LV_USE_BARCODE 0

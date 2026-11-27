@@ -14,6 +14,7 @@
 #include "netmgr.h"
 #include "tal_api.h"
 #include "tkl_output.h"
+#include "tkl_ota.h"
 #include "tuya_config.h"
 #include "tuya_iot.h"
 #include "tuya_iot_dp.h"
@@ -51,6 +52,39 @@ tuya_iot_client_t client;
 
 /* Tuya license information (uuid authkey) */
 tuya_iot_license_t license;
+
+#define MEMORY_MONITOR_INTERVAL_MS 10000
+
+static TIMER_ID memory_monitor_timer = NULL;
+
+static void memory_monitor_timer_cb(TIMER_ID timer_id, void *arg)
+{
+    (void)timer_id;
+    (void)arg;
+
+    PR_INFO("Memory monitor: free heap=%d", tal_system_get_free_heap_size());
+}
+
+static void memory_monitor_start(void)
+{
+    OPERATE_RET rt;
+
+    if (memory_monitor_timer == NULL) {
+        rt = tal_sw_timer_create(memory_monitor_timer_cb, NULL, &memory_monitor_timer);
+        if (rt != OPRT_OK) {
+            PR_ERR("Create memory monitor timer failed: %d", rt);
+            return;
+        }
+    }
+
+    PR_INFO("Memory monitor: free heap=%d", tal_system_get_free_heap_size());
+    if (!tal_sw_timer_is_running(memory_monitor_timer)) {
+        rt = tal_sw_timer_start(memory_monitor_timer, MEMORY_MONITOR_INTERVAL_MS, TAL_TIMER_CYCLE);
+        if (rt != OPRT_OK) {
+            PR_ERR("Start memory monitor timer failed: %d", rt);
+        }
+    }
+}
 
 /**
  * @brief user defined log output api, in this demo, it will use uart0 as log-tx
@@ -110,6 +144,10 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
     switch (event->id) {
     case TUYA_EVENT_BIND_START:
         PR_INFO("Device Bind Start!");
+        break;
+
+    case TUYA_EVENT_MQTT_CONNECTED:
+        memory_monitor_start();
         break;
 
     /* Print the QRCode for Tuya APP bind */
@@ -221,12 +259,23 @@ bool user_network_check(void)
     return status == NETMGR_LINK_DOWN ? false : true;
 }
 
+/* Platform OTA callbacks injected into core; without them tal_ota_* reports
+ * OPRT_NOT_SUPPORTED. */
+static const TAL_OTA_CBS_T s_ota_cbs = {
+    .start_notify = tkl_ota_start_notify,
+    .data_process = tkl_ota_data_process,
+    .end_notify   = tkl_ota_end_notify,
+};
+
 void user_main(void)
 {
     int rt = OPRT_OK;
 
     //! open iot development kit runtim init
     cJSON_InitHooks(&(cJSON_Hooks){.malloc_fn = tal_malloc, .free_fn = tal_free});
+    /* Before the log: every log line timestamps itself through the time
+     * service, whose mutex this creates. */
+    tal_time_service_init();
     tal_log_init(TAL_LOG_LEVEL_DEBUG, 1024, (TAL_LOG_OUTPUT_CB)tkl_log_output);
 
     PR_NOTICE("Application information:");
@@ -251,6 +300,9 @@ void user_main(void)
     tuya_authorize_init();
     tuya_app_cli_init();
 #endif
+
+    /* Register before the cloud connection so OTA commands reach the platform. */
+    tal_ota_register_cbs(&s_ota_cbs);
 
     reset_netconfig_start();
 

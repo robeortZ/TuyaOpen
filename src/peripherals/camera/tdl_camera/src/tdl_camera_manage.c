@@ -24,6 +24,11 @@
 #include "tdl_camera_manage.h"
 #include "tdl_camera_driver.h"
 
+/* The platform exposes TKL_* names; the camera code uses the TAL_* names. */
+#include "tkl_system.h"
+#define TAL_ENTER_CRITICAL() TKL_ENTER_CRITICAL()
+#define TAL_EXIT_CRITICAL()  TKL_EXIT_CRITICAL()
+
 /***********************************************************
 ************************macro define************************
 ***********************************************************/
@@ -56,6 +61,10 @@ typedef struct {
 
     struct tuya_list_head       raw_frame_node_list;
     struct tuya_list_head       encoded_frame_node_list;
+    /* The list cannot say: it is also empty when every node is out with the
+     * driver. */
+    bool                        raw_pool_inited;
+    bool                        encoded_pool_inited;
 
     TDD_CAMERA_DEV_HANDLE_T     tdd_hdl;
     TDD_CAMERA_INTFS_T          intfs;
@@ -273,7 +282,7 @@ static OPERATE_RET __camera_manage_init(TDL_CAMERA_FMT_E out_fmt)
         }
     
         if(NULL == sg_camera_manage.raw_thrd) {
-            THREAD_CFG_T thread_cfg = {8192, THREAD_PRIO_1, "raw_flow_task", 0};
+            THREAD_CFG_T thread_cfg = {8192, THREAD_PRIO_1, "raw_flow_task"};
             TUYA_CALL_ERR_RETURN(tal_thread_create_and_start(&(sg_camera_manage.raw_thrd), NULL, NULL,\
                                                              __raw_flow_task, NULL, &thread_cfg));
         }
@@ -286,7 +295,7 @@ static OPERATE_RET __camera_manage_init(TDL_CAMERA_FMT_E out_fmt)
         }
     
         if(NULL == sg_camera_manage.encoded_thrd) {
-            THREAD_CFG_T thread_cfg = {8192, THREAD_PRIO_1, "encoded_flow_task", 0};
+            THREAD_CFG_T thread_cfg = {8192, THREAD_PRIO_1, "encoded_flow_task"};
             TUYA_CALL_ERR_RETURN(tal_thread_create_and_start(&(sg_camera_manage.encoded_thrd), NULL, NULL,\
                                                              __encoded_flow_task, NULL, &thread_cfg));
         }
@@ -348,16 +357,23 @@ OPERATE_RET tdl_camera_dev_open(TDL_CAMERA_HANDLE_T camera_hdl,  TDL_CAMERA_CFG_
 
     raw_buf_len = cfg->width * cfg->height * CAMERA_RAW_PER_PIXEL_MAX_BYTE;
 
+    /* The pool belongs to the registered device, not to one session. */
     if(cfg->out_fmt & TDL_IMG_FMT_RAW_MASK) {
-        TUYA_CALL_ERR_RETURN(__camera_frame_node_init(&camera_dev->raw_frame_node_list, \
-                                                      CAMERA_RAW_FRAME_BUFF_CNT, raw_buf_len));
+        if(!camera_dev->raw_pool_inited) {
+            TUYA_CALL_ERR_RETURN(__camera_frame_node_init(&camera_dev->raw_frame_node_list, \
+                                                          CAMERA_RAW_FRAME_BUFF_CNT, raw_buf_len));
+            camera_dev->raw_pool_inited = true;
+        }
         camera_dev->get_raw_frame_cb = cfg->get_frame_cb;
     }
 
     if(cfg->out_fmt & TDL_IMG_FMT_ENCODED_MASK) {
         uint32_t encoded_buf_len = (raw_buf_len * CAMERA_ENCODE_MIN_COMP_PCT + 99) / 100;
-        TUYA_CALL_ERR_RETURN(__camera_frame_node_init(&camera_dev->encoded_frame_node_list, \
-                                                      CAMERA_ENCODE_FRAME_BUFF_CNT, encoded_buf_len));
+        if(!camera_dev->encoded_pool_inited) {
+            TUYA_CALL_ERR_RETURN(__camera_frame_node_init(&camera_dev->encoded_frame_node_list, \
+                                                          CAMERA_ENCODE_FRAME_BUFF_CNT, encoded_buf_len));
+            camera_dev->encoded_pool_inited = true;
+        }
         camera_dev->get_encoded_frame_cb = cfg->get_encoded_frame_cb;
     }  
     
@@ -385,13 +401,57 @@ OPERATE_RET tdl_camera_dev_open(TDL_CAMERA_HANDLE_T camera_hdl,  TDL_CAMERA_CFG_
 }
 
 /**
- * @brief Close camera device
+ * @brief Stop the camera's output, leaving the device open
  * @param camera_hdl Camera handle
- * @return OPRT_NOT_SUPPORTED (function not implemented)
+ * @return OPRT_OK on success
+ *
+ * The frame pool is left standing: nothing records where a node is between
+ * create_tdd_frame and release_tdd_frame, so no moment here is a safe one to
+ * free them in.
  */
 OPERATE_RET tdl_camera_dev_close(TDL_CAMERA_HANDLE_T camera_hdl)
 {
-    return OPRT_NOT_SUPPORTED;
+    CAMERA_DEVICE_T *camera_dev = (CAMERA_DEVICE_T *)camera_hdl;
+
+    if (NULL == camera_dev) {
+        return OPRT_INVALID_PARM;
+    }
+    if (false == camera_dev->is_open) {
+        return OPRT_OK;
+    }
+    /* Cleared first, so queued frames drain without reaching a closed app. */
+    camera_dev->is_open = false;
+
+    if (camera_dev->intfs.close) {
+        return camera_dev->intfs.close(camera_dev->tdd_hdl);
+    }
+
+    return OPRT_OK;
+}
+
+/**
+ * @brief Change the encoder target bitrate while the stream is running
+ * @param camera_hdl Camera handle
+ * @param kbps target bitrate in kbps
+ * @return OPRT_OK when accepted, OPRT_RESOURCE_NOT_READY when the encoder is
+ *         still applying a previous request, OPRT_NOT_SUPPORTED when the
+ *         device has no such control, or another error code
+ */
+OPERATE_RET tdl_camera_dev_set_bitrate(TDL_CAMERA_HANDLE_T camera_hdl, uint32_t kbps)
+{
+    CAMERA_DEVICE_T *camera_dev = (CAMERA_DEVICE_T *)camera_hdl;
+
+    if (NULL == camera_dev || 0 == kbps) {
+        return OPRT_INVALID_PARM;
+    }
+    if (false == camera_dev->is_open) {
+        return OPRT_COM_ERROR;
+    }
+    if (NULL == camera_dev->intfs.set_bitrate) {
+        return OPRT_NOT_SUPPORTED;
+    }
+
+    return camera_dev->intfs.set_bitrate(camera_dev->tdd_hdl, kbps);
 }
 
 /**
@@ -425,7 +485,7 @@ OPERATE_RET tdl_camera_device_register(char *name, TDD_CAMERA_DEV_HANDLE_T tdd_h
     camera_dev->info.max_fps     = dev_info->max_fps;
     camera_dev->info.max_width   = dev_info->max_width;
     camera_dev->info.max_height  = dev_info->max_height;
-    camera_dev->info.sr_fmt      = dev_info->fmt;
+    camera_dev->info.supported_fmts = dev_info->supported_fmts;
     camera_dev->info.yuv_order   = dev_info->yuv_order;
 
     INIT_LIST_HEAD(&(camera_dev->raw_frame_node_list));

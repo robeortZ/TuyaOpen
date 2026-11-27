@@ -24,6 +24,9 @@ rsource "./OS_SERVICE_Kconfig"
 
 choice
     prompt "Choice a board"
+    # Keep TUYA_T5AI_BOARD as default even if other boards are listed first.
+    # Old configs often only set LCD/camera options and omit BOARD_CHOICE_*.
+    default BOARD_CHOICE_TUYA_T5AI_BOARD
 
     config BOARD_CHOICE_TUYA_T5AI_BOARD
         bool "TUYA_T5AI_BOARD"
@@ -110,6 +113,37 @@ choice
         bool "T5AI_MODULE"
         if (BOARD_CHOICE_T5AI_MODULE)
             rsource "./T5AI_MODULE/Kconfig"
+        endif
+
+    config BOARD_CHOICE_LCKFB_T5AI_TOUCH
+        bool "LCKFB_T5AI_TOUCH"
+        if (BOARD_CHOICE_LCKFB_T5AI_TOUCH)
+            rsource "./LCKFB_T5AI_TOUCH/Kconfig"
+        endif
+
+
+    config BOARD_CHOICE_ZECTRIX_T5AI_NOTE_4
+        bool "ZECTRIX_T5AI_NOTE_4"
+        if (BOARD_CHOICE_ZECTRIX_T5AI_NOTE_4)
+            rsource "./ZECTRIX_T5AI_NOTE_4/Kconfig"
+        endif
+
+    config BOARD_CHOICE_NICEMCU_T5_DEV
+        bool "NiceMCU-T5-DEV"
+        if (BOARD_CHOICE_NICEMCU_T5_DEV)
+            rsource "./NICEMCU_T5_DEV/Kconfig"
+        endif
+
+    config BOARD_CHOICE_NICEMCU_T5_2_8ISP
+        bool "NiceMCU-T5-2.8ISP"
+        if (BOARD_CHOICE_NICEMCU_T5_2_8ISP)
+            rsource "./NICEMCU_T5_2_8ISP/Kconfig"
+        endif
+
+    config BOARD_CHOICE_NICEMCU_T5_0_96ISP
+        bool "NiceMCU-T5-0.96ISP"
+        if (BOARD_CHOICE_NICEMCU_T5_0_96ISP)
+            rsource "./NICEMCU_T5_0_96ISP/Kconfig"
         endif
 
 # <new-board-add: This line cannot be deleted or modified>
