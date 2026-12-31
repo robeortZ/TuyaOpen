@@ -110,3 +110,9 @@ if (CONFIG_ENABLE_CAMERA)
         "${COMMON_PATH}/camera"
     )
 endif()
+
+if (CONFIG_BOARD_CHOICE STREQUAL "M5STACK_STACKCHAN")
+    file(GLOB STACKCHAN_SRCS "${COMMON_PATH}/stackchan/*.c")
+    list(APPEND BOARD_SRC ${STACKCHAN_SRCS})
+    list(APPEND BOARD_INC "${COMMON_PATH}/stackchan")
+endif()

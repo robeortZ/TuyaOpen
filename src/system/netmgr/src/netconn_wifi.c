@@ -359,6 +359,9 @@ static OPERATE_RET __wifi_link_activete_cb(void *data)
     PR_DEBUG("__wifi_link_activete_cb");
     // stop all netcfg
     rt = netcfg_stop(NETCFG_STOP_ALL_CFG_MODULE);
+#if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
+    ble_netcfg_stop();
+#endif
 
     return rt;
 }
@@ -381,6 +384,9 @@ OPERATE_RET __netconn_wifi_netcfg_finish(int type, netcfg_info_t *info)
 
     // stop all netcfg
     netcfg_stop(NETCFG_STOP_ALL_CFG_MODULE);
+#if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
+    ble_netcfg_stop();
+#endif
 
     tuya_binding_info_t binding;
     memset(&binding, 0, sizeof(tuya_binding_info_t));
@@ -481,6 +487,9 @@ static OPERATE_RET __wifi_reset_event_cb(void *data)
     } else {
         // stop all netcfg
         rt = netcfg_stop(NETCFG_STOP_ALL_CFG_MODULE);
+#if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
+        ble_netcfg_stop();
+#endif
     }
 
     return rt;
@@ -662,6 +671,9 @@ OPERATE_RET netconn_wifi_get(netmgr_conn_config_type_e cmd, void *param)
     } break;
     case NETCONN_CMD_STATUS:
         *(netmgr_status_e *)param = netmgr_wifi->base.status;
+        break;
+    case NETCONN_CMD_RSSI:
+        TUYA_CALL_ERR_RETURN(tal_wifi_station_get_conn_ap_rssi((int8_t *)param));
         break;
     default:
         return OPRT_NOT_SUPPORTED;
